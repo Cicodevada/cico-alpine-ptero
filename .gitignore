@@ -3,3 +3,4 @@ alpine/
 cico.conf
 services/
 __pycache__/
+cico.log*

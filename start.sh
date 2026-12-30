@@ -8,6 +8,7 @@ ROOT="$BASE/alpine"          # sistema Alpine
 STATE="$BASE/.cico"          # proot e controle da instalação
 SERVICES="$BASE/services"    # aparece como /services dentro do Alpine
 CONF="$BASE/cico.conf"
+CRASH_LOG="$BASE/cico.log"
 PROOT="$STATE/proot"
 
 CDN="https://dl-cdn.alpinelinux.org/alpine"
@@ -21,8 +22,15 @@ PROOT_SHA256_aarch64="fa10b1a7818c2f5b1dcb5834450570c368c9ecf66d31521509621b95c4
 
 SSH_PORT=""
 SSH_HOST=""
+# O painel só sai de "Iniciando" quando vê o texto que o egg espera, e não dá
+# para saber qual é. Estes são os mais comuns; o cico.conf pode trocar.
+PANEL_READY="Started server on port | started on port | Server started and is ready to accept connections
+change this text 1 | change this text 2 | change this part | change me
+Logged in as | Bot logged in as | Bot is now running | Bot started | Ready! | ready
+Finished Loading | Server started | started | running | Online | online | Iniciado | iniciado"
 LINK2SYMLINK=0
 NO_SECCOMP=0
+NOTICE=""                    # última queda, mostrada no resumo do boot
 
 ESC=$(printf '\033')
 RESET="${ESC}[0m"; BOLD="${ESC}[1m"; DIM="${ESC}[2m"
@@ -104,7 +112,8 @@ guest() {
         HOME=/root USER=root LANG=C.UTF-8 TERM="${TERM:-xterm-256color}" \
         PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
         TZ="${TZ:-}" SERVER_IP="${SERVER_IP:-}" SERVER_PORT="${SERVER_PORT:-}" \
-        SSH_PORT="$SSH_PORT" SSH_HOST="$SSH_HOST" PROOT_TMP_DIR="$STATE/tmp" "$@"
+        SSH_PORT="$SSH_PORT" SSH_HOST="$SSH_HOST" \
+        PANEL_READY="$PANEL_READY" NOTICE="$NOTICE" PROOT_TMP_DIR="$STATE/tmp" "$@"
 }
 
 # O painel só mostra linhas completas: toda pergunta termina com \n.
@@ -269,6 +278,8 @@ install() {
 SSH_PORT=$SSH_PORT
 # Endereço do servidor, só para mostrar o comando pronto no boot.
 SSH_HOST=$SSH_HOST
+# Se o painel ficar em "Iniciando", tire o # e ponha o texto "done" do egg.
+#PANEL_READY="texto"
 # Detectados na instalação; normalmente não precisa mexer.
 LINK2SYMLINK=$LINK2SYMLINK
 NO_SECCOMP=$NO_SECCOMP
@@ -330,6 +341,13 @@ for service in /services/*.sh; do
 done
 
 sleep 2
+
+# Mostra ao painel os textos de "iniciado" mais comuns e limpa a tela.
+CLEAR="${ESC}[H${ESC}[2J${ESC}[3J"
+printf '%s\n' "$PANEL_READY"
+printf '%s' "$CLEAR"
+cat /usr/local/share/cico-banner
+
 line="  $DIM──────────────────────────────────────────────────$RESET"
 echo
 echo "$line"
@@ -343,6 +361,7 @@ else
 fi
 row "Serviços" "${names:-nenhum ainda, coloque um .sh em services/}"
 row "Logs    " "$LOGS"
+[ -z "$NOTICE" ] || row "Aviso   " "$NOTICE"
 echo "$line"
 cmd() { printf '    %s%s%s : %s\n' "$BOLD" "$1" "$RESET" "$2"; }
 echo
@@ -361,7 +380,9 @@ echo
 fast=0
 while [ "$fast" -lt 3 ]; do
     started=$(date +%s)
-    /bin/bash -il
+    # +m: sem isso o shell vira dono do console e, se o Alpine cair, o próximo
+    # não consegue mais ler o que você digita.
+    /bin/ash +m -il
     if [ $(( $(date +%s) - started )) -lt 2 ]; then fast=$(( fast + 1 )); else fast=0; fi
     echo "Shell do console fechou. Para desligar, use o Stop do painel."
     sleep 1
@@ -371,16 +392,98 @@ wait
 INIT
     chmod 755 "$ROOT/usr/local/sbin/cico-init"
 
-    mkdir -p "$ROOT/etc/profile.d"
+    mkdir -p "$ROOT/usr/local/share" "$ROOT/etc/profile.d"
+    banner > "$ROOT/usr/local/share/cico-banner"
     cat > "$ROOT/etc/profile.d/cico.sh" <<'PROFILE'
 # Criado pelo cico-alpine-ptero a cada boot.
-[ -z "${BASH_VERSION:-}" ] || PS1='\[\e[1;36m\]\u@alpine\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ '
+PS1='\[\e[1;36m\]\u@alpine\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ '
 alias ls='ls --color=auto' ll='ls -lah'
 PROFILE
     # Só troca a mensagem de login padrão, nunca uma sua.
     if [ ! -s "$ROOT/etc/motd" ] || grep -q 'Welcome to Alpine' "$ROOT/etc/motd"; then
         banner > "$ROOT/etc/motd"
     fi
+}
+
+note() {
+    printf '[cico] %s\n' "$*"
+    if [ "$(wc -c 2>/dev/null < "$CRASH_LOG" || echo 0)" -gt 1000000 ]; then
+        mv -f "$CRASH_LOG" "$CRASH_LOG.old" || :
+    fi
+    # Disco cheio não pode derrubar o servidor.
+    { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$CRASH_LOG"; } 2>/dev/null || :
+}
+
+# Quantos processos o Linux já matou aqui por falta de RAM (cgroup v2 ou v1).
+oom_kills() {
+    n=$(cat /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory/memory.oom_control 2>/dev/null \
+        | awk '$1 == "oom_kill" { print $2; exit }') || :
+    echo "${n:-0}"
+}
+
+# Enquanto o Alpine roda: anota falta de RAM e o último sinal de vida.
+watch_health() {
+    before=$(oom_kills)
+    while kill -0 "$$" 2>/dev/null; do
+        : > "$STATE/running" || :
+        sleep 10
+        now=$(oom_kills)
+        [ "$now" -le "$before" ] || note "FALTOU RAM: o Linux matou $((now - before)) processo(s)."
+        before=$now
+    done
+}
+
+# Sem o proot, o que sobrou do Alpine não funciona e ainda segura a porta.
+kill_leftovers() {
+    for proc in /proc/[0-9]*; do
+        exe=$(readlink "$proc/exe" 2>/dev/null) || continue
+        case "$exe" in
+            "$STATE"/*|"$ROOT"/*) kill -9 "${proc#/proc/}" 2>/dev/null || : ;;
+        esac
+    done
+}
+
+# Mantém o Alpine no ar até o Stop do painel.
+run_forever() {
+    if [ -e "$STATE/running" ]; then
+        NOTICE="o container inteiro caiu após $(date -r "$STATE/running" '+%F %T') (Kill, host reiniciou ou faltou RAM)"
+        note "$NOTICE"
+    fi
+    tty_mode=$(stty -g 2>/dev/null) || tty_mode=""
+    stopping=0
+    delay=5
+    # O Stop chega ao grupo todo: o cico-init morre, o proot sai e voltamos aqui.
+    trap 'stopping=1' INT TERM
+    while :; do
+        started=$(date +%s)
+        oom=$(oom_kills)
+        watch_health </dev/null &
+        watcher=$!
+        code=0
+        (guest /bin/sh /usr/local/sbin/cico-init) || code=$?
+        kill "$watcher" 2>/dev/null || :
+        wait "$watcher" 2>/dev/null || :
+        kill_leftovers
+        [ -z "$tty_mode" ] || stty "$tty_mode" 2>/dev/null || :
+        if [ "$stopping" = 1 ]; then break; fi
+
+        # Durou bastante: queda isolada. Caiu logo: espera cada vez mais.
+        if [ $(( $(date +%s) - started )) -ge 60 ]; then
+            delay=5
+        else
+            delay=$(( delay * 2 ))
+            [ "$delay" -le 60 ] || delay=60
+        fi
+        why="código $code"
+        [ "$(oom_kills)" -le "$oom" ] || why="$why, faltou RAM"
+        NOTICE="o Alpine caiu em $(date '+%F %T') ($why)"
+        note "$NOTICE. Subindo de novo em ${delay}s..."
+        sleep "$delay" || :
+        if [ "$stopping" = 1 ]; then break; fi
+    done
+    rm -f "$STATE/running"
+    echo "Desligado."
+    exit 0
 }
 
 ARCH=$(uname -m)
@@ -399,4 +502,4 @@ banner
 valid_port "$SSH_PORT" || die "SSH_PORT inválida em $CONF."
 
 write_init
-guest /bin/sh /usr/local/sbin/cico-init
+run_forever

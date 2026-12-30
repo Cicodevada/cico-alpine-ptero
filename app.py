@@ -1,4 +1,7 @@
-"""cico-alpine-ptero: roda o start.sh local; se ele não existir, baixa do GitHub."""
+"""Para hospedagens que só iniciam um arquivo Python: roda o start.sh ao lado.
+
+Se o start.sh não existir, baixa do GitHub. Todo o resto fica nele.
+"""
 import os
 import signal
 import subprocess
@@ -22,6 +25,13 @@ def baixar():
     os.replace(SCRIPT + ".tmp", SCRIPT)
 
 
+def parar(_sinal, _frame):
+    # O Stop pode chegar só aqui; o start.sh e o Alpine precisam receber também.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    os.killpg(os.getpgrp(), signal.SIGINT)
+
+
 def main():
     if not os.path.exists(SCRIPT):
         try:
@@ -32,12 +42,6 @@ def main():
             return 1
 
     processo = subprocess.Popen(["/bin/sh", SCRIPT], cwd=BASE)
-
-    # O start.sh vira o proot (exec), que ignora SIGINT/SIGTERM mas encerra
-    # tudo com SIGQUIT. Sem isto o botão Stop do painel ficaria preso.
-    def parar(_sinal, _frame):
-        processo.send_signal(signal.SIGQUIT)
-
     signal.signal(signal.SIGINT, parar)
     signal.signal(signal.SIGTERM, parar)
     return processo.wait()
